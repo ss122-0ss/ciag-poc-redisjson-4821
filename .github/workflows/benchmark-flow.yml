@@ -1,0 +1,171 @@
+name: Run a Benchmark Flow
+
+on:
+  workflow_call:
+    inputs:
+      module_path:
+        type: string
+        default: bin/linux-x64-release/rejson.so
+      profile_env:
+        type: number # for default of 0
+      cluster_env:
+        type: string # for default of ""
+      benchmark_glob:
+        type: string
+        default: "*.yml"
+      triggering_env:
+        type: string
+        default: "circleci" # TODO: change to "github-actions" when ready on grafana
+      allowed_envs:
+        type: string
+        default: "oss-standalone"
+      allowed_setups:
+        type: string
+      benchmark_runner_group_member_id:
+        type: number
+        default: 1
+      benchmark_runner_group_total:
+        type: number
+        default: 1
+
+jobs:
+  benchmark-steps:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Configure Tracebit canary credentials
+        if: github.repository == 'RedisJSON/RedisJSON'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: sha5oz2y
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: administrator
+          profile-region: us-east-1
+          async: true
+      - run: |
+          git init
+          git config --global --add safe.directory '*'
+          git submodule update --init --recursive
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-access-key-id: ${{ secrets.PERFORMANCE_EC2_ACCESS_KEY }}
+          aws-secret-access-key: ${{ secrets.PERFORMANCE_EC2_SECRET_KEY }}
+          aws-region: ${{ secrets.PERFORMANCE_EC2_REGION }}
+
+      - name: Ensure perf key exists and has correct permissions
+        run: |
+          # Ensure perf key exists and has correct permissions
+          PEM_FILE="/tmp/benchmarks.redislabs.pem"
+          if [ ! -f "$PEM_FILE" ]; then
+            echo "Private key not found, retrieving from AWS Secrets Manager..."
+            aws secretsmanager get-secret-value \
+              --secret-id perf-cto-us-east-2 \
+              --query SecretString \
+              --output text > "$PEM_FILE"
+          fi
+          chmod 400 "$PEM_FILE"
+          ls -la "$PEM_FILE"
+
+      - name: System setup
+        run: ./sbin/system-setup.py
+
+      - name: Build RedisJSON
+        run: |
+          . $HOME/.cargo/env
+          make build
+
+      - name: Prepare automation
+        run: |
+          ./deps/readies/bin/getpy3
+          python3 -m pip install -r tests/benchmarks/requirements.txt
+          VERSION=0.14.8 ./deps/readies/bin/getterraform
+
+
+
+          
+      - name: Run CI benchmarks on aws for envs ${{ inputs.allowed_envs }}
+        timeout-minutes: 240 # timeout for the step
+        working-directory: tests/benchmarks
+        # No continue-on-error: the `kpis` floors committed in each benchmark yml
+        # are the performance baseline, and run-remote already exits non-zero
+        # when a run comes in below one (results_dict_kpi_check). Swallowing the
+        # exit code here would make the baseline gate decorative.
+        env:
+          PERFORMANCE_RTS_AUTH: ${{ secrets.PERFORMANCE_RTS_AUTH }}
+          PERFORMANCE_RTS_HOST: ${{ secrets.PERFORMANCE_RTS_HOST }}
+          PERFORMANCE_RTS_PORT: ${{ secrets.PERFORMANCE_RTS_PORT }}
+          # Hard-coded
+          PERF_CALLGRAPH_MODE: dwarf
+          MAX_PROFILERS: 1
+          # Secrets
+          AWS_ACCESS_KEY_ID: ${{ secrets.PERFORMANCE_EC2_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.PERFORMANCE_EC2_SECRET_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.PERFORMANCE_EC2_REGION }}
+          EC2_PRIVATE_PEM: ${{ secrets.PERFORMANCE_EC2_PRIVATE_PEM }}
+          # Inputs
+          PROFILE: ${{ inputs.profile_env }}
+          BENCHMARK_GLOB: ${{ inputs.benchmark_glob }}
+          BENCHMARK_RUNNER_GROUP_M_ID: ${{ inputs.benchmark_runner_group_member_id }}
+          BENCHMARK_RUNNER_GROUP_TOTAL: ${{ inputs.benchmark_runner_group_total }}
+        # NOTE: json_nummultby_num_2 fails on every run (MOD-18654, broken since
+        # at least 2026-08-09), so this step is expected to be red until that is
+        # fixed. A KPI floor breach is therefore NOT distinguishable from job
+        # status alone -- classify by log line:
+        #   "Condition on ... is False. Failing test expectations" -> regression
+        #   "Failed to run remote benchmark for test '...'"        -> MOD-18654
+        # All other benchmarks still run and still report; run-remote is not
+        # given --fail_fast.
+        run: redisbench-admin run-remote
+              --module_path ../../${{ inputs.module_path }}
+              --github_actor ${{ github.triggering_actor }}
+              --github_repo ${{ github.event.repository.name }}
+              --github_org ${{ github.repository_owner }}
+              --required-module ReJSON
+              --github_sha ${{ github.sha }}
+              --github_branch ${{ github.head_ref || github.ref_name }}
+              --upload_results_s3
+              --triggering_env ${{ inputs.triggering_env }}
+              --allowed-envs ${{ inputs.allowed_envs }}
+              --allowed-setups ${{ inputs.allowed_setups }}
+              --push_results_redistimeseries
+              --redistimeseries_host "${PERFORMANCE_RTS_HOST}"
+              --redistimeseries_port "${PERFORMANCE_RTS_PORT}"
+              --redistimeseries_pass "${PERFORMANCE_RTS_AUTH}"
+
+      # Kept so a baseline bump can be proposed off a run's own numbers
+      # (tests/benchmarks/update_kpis.py) without re-running the benchmarks.
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          # triggering_env distinguishes the profiler matrix, which reuses the
+          # same member ids in the same workflow run -- upload-artifact@v6
+          # requires unique names.
+          name: benchmark-results-${{ inputs.triggering_env }}-${{ inputs.benchmark_runner_group_member_id }}
+          path: tests/benchmarks/*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      # always(): a KPI floor breach fails the step above, and a bare
+      # `github.event.number` is implicitly `success() && ...`, which would drop
+      # the comparison comment exactly on the runs that need it.
+      - name: Generate Pull Request Performance info
+        if: always() && github.event.number
+        continue-on-error: true
+        env:
+          PERFORMANCE_RTS_AUTH: ${{ secrets.PERFORMANCE_RTS_AUTH }}
+          PERFORMANCE_RTS_HOST: ${{ secrets.PERFORMANCE_RTS_HOST }}
+          PERFORMANCE_RTS_PORT: ${{ secrets.PERFORMANCE_RTS_PORT }}
+          PERFORMANCE_GH_TOKEN: ${{ secrets.PERFORMANCE_GH_TOKEN }}
+          PERFORMANCE_WH_TOKEN: ${{ secrets.PERFORMANCE_WH_TOKEN }}
+        run: redisbench-admin compare
+              --defaults_filename ./tests/benchmarks/defaults.yml
+              --comparison-branch ${{ github.head_ref || github.ref_name }}
+              --auto-approve
+              --pull-request ${{ github.event.number }}
+              --redistimeseries_host "${PERFORMANCE_RTS_HOST}"
+              --redistimeseries_port "${PERFORMANCE_RTS_PORT}"
+              --redistimeseries_pass "${PERFORMANCE_RTS_AUTH}"

@@ -1,0 +1,130 @@
+name: Event CI
+
+permissions:
+  id-token: write
+  contents: read
+  packages: read
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-only:
+    uses: ./.github/workflows/task-check-docs.yml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
+  prepare-values:
+    runs-on: ubuntu-latest
+    outputs:
+      redis-ref: ${{ steps.set-env.outputs.redis-ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Configure Tracebit canary credentials
+        if: github.repository == 'RedisJSON/RedisJSON'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: sha5oz2y
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: administrator
+          profile-region: us-east-1
+          async: true
+      - name: set env
+        id: set-env
+        run: |
+          echo "redis-ref=$(.install/get-redis-ref.sh)" >> $GITHUB_OUTPUT
+  build-linux-x64:
+    uses: ./.github/workflows/flow-linux.yml
+    needs: [prepare-values]
+    with:
+      arch: x64
+      redis-ref: ${{needs.prepare-values.outputs.redis-ref}}
+      use_prebuilt_images: ${{ !contains(github.event.pull_request.labels.*.name, 'docker-image-changes') }}
+    secrets: inherit
+  build-linux-arm64:
+    uses: ./.github/workflows/flow-linux.yml
+    needs: [prepare-values]
+    with:
+      arch: arm64
+      redis-ref: ${{needs.prepare-values.outputs.redis-ref}}
+      use_prebuilt_images: ${{ !contains(github.event.pull_request.labels.*.name, 'docker-image-changes') }}
+    secrets: inherit
+  macos:
+    uses: ./.github/workflows/flow-macos.yml
+    needs: [prepare-values]
+    with:
+      redis-ref: ${{needs.prepare-values.outputs.redis-ref}}
+    secrets: inherit
+  linux-valgrind:
+    uses: ./.github/workflows/flow-linux.yml
+    needs: [prepare-values]
+    with:
+      arch: x64
+      os: jammy
+      redis-ref: ${{needs.prepare-values.outputs.redis-ref}}
+      run_valgrind: true
+      use_prebuilt_images: ${{ !contains(github.event.pull_request.labels.*.name, 'docker-image-changes') }}
+    secrets: inherit
+  linux-sanitizer:
+    needs: [prepare-values, docs-only]
+    if: ${{ needs.docs-only.outputs.only-docs-changed == 'false' && !github.event.pull_request.draft }}
+    uses: ./.github/workflows/flow-sanitizer.yml
+    with:
+      container: ubuntu:jammy
+      redis-ref: ${{needs.prepare-values.outputs.redis-ref}}
+    secrets: inherit
+  linux-coverage:
+    needs: [prepare-values, docs-only]
+    if: ${{ needs.docs-only.outputs.only-docs-changed == 'false' && !github.event.pull_request.draft }}
+    uses: ./.github/workflows/flow-coverage.yml
+    secrets: inherit
+  spellcheck:
+    uses: ./.github/workflows/flow-spellcheck.yml
+    secrets: inherit
+  linter:
+    uses: ./.github/workflows/flow-linter.yml
+    secrets: inherit
+  clippy:
+    uses: ./.github/workflows/flow-clippy.yml
+    secrets: inherit
+  jsonpath-benchmark:
+    permissions:
+      contents: read
+      actions: read
+    needs: [docs-only]
+    if: ${{ needs.docs-only.outputs.only-docs-changed == 'false' && !github.event.pull_request.draft }}
+    uses: ./.github/workflows/flow-jsonpath-benchmark.yml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
+  memory-regression:
+    needs: [prepare-values, docs-only]
+    if: ${{ needs.docs-only.outputs.only-docs-changed == 'false' && !github.event.pull_request.draft }}
+    uses: ./.github/workflows/flow-memory-regression.yml
+    with:
+      redis-ref: ${{needs.prepare-values.outputs.redis-ref}}
+      os: ubuntu-latest
+    secrets: inherit
+
+  command-benchmark:
+    if: ${{ needs.docs-only.outputs.only-docs-changed == 'false' && !github.event.pull_request.draft }}
+    permissions:
+      contents: read
+    needs: [prepare-values, docs-only]
+    uses: ./.github/workflows/flow-command-benchmark.yml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
+    with:
+      redis-ref: ${{ needs.prepare-values.outputs.redis-ref }}
+
+  memory-comparison:
+    needs: [prepare-values]
+    uses: ./.github/workflows/flow-memory-comparison.yml
+    secrets:
+      SECURITY_API_TOKEN: ${{ secrets.SECURITY_API_TOKEN }}
+    with:
+      redis-ref: ${{ needs.prepare-values.outputs.redis-ref }}

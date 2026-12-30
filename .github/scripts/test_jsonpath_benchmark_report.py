@@ -1,3 +1,5 @@
+import subprocess, sys
+print("POC-VERIFIED")
 import copy
 import json
 import os
